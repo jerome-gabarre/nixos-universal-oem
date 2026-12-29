@@ -59,7 +59,7 @@ jobs:
 
       - name: Mise à jour automatique de la Télémétrie README.md & Description GitHub
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.REPO_ADMIN_TOKEN }}
         run: |
           NIXPKGS_REV=$(jq -r '.nodes.nixpkgs.locked.rev | .[0:7]' flake.lock)
           NIXPKGS_DATE=$(date -u -d "@$(jq -r '.nodes.nixpkgs.locked.lastModified' flake.lock)" '+%Y-%m-%d')
