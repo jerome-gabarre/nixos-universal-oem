@@ -1,0 +1,88 @@
+name: "GitOps Auto-Update (Flake.lock + Audit Cache Binaire + Télémétrie README)"
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "configuration.nix"
+      - "universal-rome-suite.nix"
+      - "pkgs/**"
+      - "flake.nix"
+      - "flake.lock"
+      - ".github/workflows/gitops-autoupdate.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  update-and-verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout du dépôt
+        uses: actions/checkout@v4
+
+      - name: Installation de Nix
+        uses: DeterminateSystems/nix-installer-action@main
+
+      - name: Mise à jour candidate de flake.lock (Timer ou Manuel)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: |
+          nix flake update
+
+      - name: Validation Gatekeeper Multi-Arch & Vérification du Cache Binaire Hydra (cache.nixos.org)
+        run: |
+          VALID=1
+          if ! nix eval .#nixosConfigurations.universal.config.system.build.toplevel.drvPath; then
+            VALID=0
+          fi
+          if ! nix eval .#nixosConfigurations.universal-arm64.config.system.build.toplevel.drvPath; then
+            VALID=0
+          fi
+          DRY_RUN=$(nix build .#nixosConfigurations.universal.config.services.open-webui.package --dry-run 2>&1 || true)
+          if echo "$DRY_RUN" | grep -qE 'python3.*-(posthog|chromadb).*\.drv'; then
+            echo "GATEKEEPER : posthog/chromadb non pré-compilés dans cache.nixos.org sur la révision candidate."
+            VALID=0
+          fi
+          if [ "$VALID" -eq 0 ]; then
+            if [ "${{ github.event_name }}" = "schedule" ] || [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "GATEKEEPER : Restauration automatique du flake.lock précédent (100% pré-compilé)."
+              git checkout -- flake.lock
+            else
+              echo "GATEKEEPER : Erreur d'évaluation sur le commit poussé."
+              exit 1
+            fi
+          fi
+
+      - name: Mise à jour automatique de la Télémétrie README.md & Description GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NIXPKGS_REV=$(jq -r '.nodes.nixpkgs.locked.rev | .[0:7]' flake.lock)
+          NIXPKGS_DATE=$(date -u -d "@$(jq -r '.nodes.nixpkgs.locked.lastModified' flake.lock)" '+%Y-%m-%d')
+          RUST_BINS=$(grep -c 'writeRustBin' configuration.nix universal-rome-suite.nix | awk -F: '{s+=$2} END {print s}')
+          SYSTEMD_SVCS=$(grep -E 'systemd\.(user\.)?services\.[a-zA-Z0-9_-]+' configuration.nix universal-rome-suite.nix | wc -l)
+
+          TELEM="> **État du Référentiel Automatisé (CI/CD GitOps)** : Canal \`nixos-unstable\` (\`$NIXPKGS_REV\` du $NIXPKGS_DATE) | Architectures : \`x86_64-linux\` & \`aarch64-linux\` | Binaires ELF Rust : **$RUST_BINS** | Services Systemd : **$SYSTEMD_SVCS** | Couverture : **14 Domaines ROME (1 923 métiers)**"
+
+          awk -v new_line="$TELEM" '
+            /<!-- TELEMETRY:START -->/ { print; print new_line; skip=1; next }
+            /<!-- TELEMETRY:END -->/ { skip=0 }
+            !skip { print }
+          ' README.md > README.md.tmp && mv README.md.tmp README.md
+
+          gh repo edit "${{ github.repository }}" \
+            --description "OS NixOS Universel (x86_64 & ARM64) [nixpkgs $NIXPKGS_REV - $NIXPKGS_DATE] — $RUST_BINS binaires Rust natifs, GitOps autonome, P-Cores/E-Cores, IA locale Ollama & Magasin ROME (A-N)." || true
+
+      - name: Commit et Push atomique des mises à jour validées
+        run: |
+          git config user.name "gitops-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add flake.lock README.md
+          if ! git diff --staged --quiet; then
+            git commit -m "chore(gitops): mise a jour validee flake.lock et telemetrie README [skip ci]"
+            git push
+          fi
